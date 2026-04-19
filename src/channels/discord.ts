@@ -1,4 +1,11 @@
-import { Client, Events, GatewayIntentBits, Message, TextChannel } from 'discord.js';
+import {
+  Client,
+  Events,
+  GatewayIntentBits,
+  Message,
+  Partials,
+  TextChannel,
+} from 'discord.js';
 
 import { ASSISTANT_NAME, TRIGGER_PATTERN } from '../config.js';
 import { readEnvFile } from '../env.js';
@@ -37,6 +44,7 @@ export class DiscordChannel implements Channel {
         GatewayIntentBits.MessageContent,
         GatewayIntentBits.DirectMessages,
       ],
+      partials: [Partials.Channel, Partials.Message, Partials.User],
     });
 
     this.client.on(Events.MessageCreate, async (message: Message) => {
@@ -88,18 +96,20 @@ export class DiscordChannel implements Channel {
 
       // Handle attachments — store placeholders so the agent knows something was sent
       if (message.attachments.size > 0) {
-        const attachmentDescriptions = [...message.attachments.values()].map((att) => {
-          const contentType = att.contentType || '';
-          if (contentType.startsWith('image/')) {
-            return `[Image: ${att.name || 'image'}]`;
-          } else if (contentType.startsWith('video/')) {
-            return `[Video: ${att.name || 'video'}]`;
-          } else if (contentType.startsWith('audio/')) {
-            return `[Audio: ${att.name || 'audio'}]`;
-          } else {
-            return `[File: ${att.name || 'file'}]`;
-          }
-        });
+        const attachmentDescriptions = [...message.attachments.values()].map(
+          (att) => {
+            const contentType = att.contentType || '';
+            if (contentType.startsWith('image/')) {
+              return `[Image: ${att.name || 'image'}]`;
+            } else if (contentType.startsWith('video/')) {
+              return `[Video: ${att.name || 'video'}]`;
+            } else if (contentType.startsWith('audio/')) {
+              return `[Audio: ${att.name || 'audio'}]`;
+            } else {
+              return `[File: ${att.name || 'file'}]`;
+            }
+          },
+        );
         if (content) {
           content = `${content}\n${attachmentDescriptions.join('\n')}`;
         } else {
@@ -125,7 +135,13 @@ export class DiscordChannel implements Channel {
 
       // Store chat metadata for discovery
       const isGroup = message.guild !== null;
-      this.opts.onChatMetadata(chatJid, timestamp, chatName, 'discord', isGroup);
+      this.opts.onChatMetadata(
+        chatJid,
+        timestamp,
+        chatName,
+        'discord',
+        isGroup,
+      );
 
       // Only deliver full message for registered groups
       const group = this.opts.registeredGroups()[chatJid];
@@ -159,10 +175,120 @@ export class DiscordChannel implements Channel {
       logger.error({ err: err.message }, 'Discord client error');
     });
 
+    // DM fallback: discord.js v14.26.3 fails to materialize DM channels on
+    // MessageCreate because Action.getChannel doesn't pass `type` to
+    // Channel.create, so Events.MessageCreate is never emitted for DMs.
+    // We bypass that by handling raw MESSAGE_CREATE packets ourselves when
+    // guild_id is null. Guild messages still flow through the normal
+    // Events.MessageCreate handler above.
+    this.client!.on(
+      'raw' as unknown as typeof Events.MessageCreate,
+      (packet: unknown) => {
+        const p = packet as {
+          t?: string;
+          d?: {
+            id: string;
+            channel_id: string;
+            guild_id?: string;
+            author?: {
+              id: string;
+              bot?: boolean;
+              username?: string;
+              global_name?: string;
+            };
+            content?: string;
+            timestamp?: string;
+            mentions?: Array<{ id: string }>;
+            referenced_message?: { id: string; author?: { username?: string } };
+          };
+        };
+        if (p?.t !== 'MESSAGE_CREATE') return;
+        if (!p.d) return;
+        // Skip guild messages — those go through Events.MessageCreate normally
+        if (p.d.guild_id) return;
+        // Skip bot messages
+        if (p.d.author?.bot) return;
+
+        const channelId = p.d.channel_id;
+        const chatJid = `dc:${channelId}`;
+        const senderName =
+          p.d.author?.global_name || p.d.author?.username || 'unknown';
+        const sender = p.d.author?.id || 'unknown';
+        let content = p.d.content ?? '';
+        const timestamp =
+          p.d.timestamp || new Date(Date.now()).toISOString();
+
+        // Translate Discord @bot mentions into TRIGGER_PATTERN format
+        const botId = this.client?.user?.id;
+        if (botId) {
+          const isBotMentioned =
+            p.d.mentions?.some((m) => m.id === botId) ||
+            content.includes(`<@${botId}>`) ||
+            content.includes(`<@!${botId}>`);
+          if (isBotMentioned) {
+            content = content
+              .replace(new RegExp(`<@!?${botId}>`, 'g'), '')
+              .trim();
+            if (!TRIGGER_PATTERN.test(content)) {
+              content = `@${ASSISTANT_NAME} ${content}`;
+            }
+          }
+        }
+
+        // Reply context
+        if (p.d.referenced_message?.author?.username) {
+          content = `[Reply to ${p.d.referenced_message.author.username}] ${content}`;
+        }
+
+        // DMs have no guild — chat name is just the sender
+        this.opts.onChatMetadata(
+          chatJid,
+          timestamp,
+          senderName,
+          'discord',
+          false,
+        );
+
+        const group = this.opts.registeredGroups()[chatJid];
+        if (!group) {
+          logger.debug(
+            { chatJid, senderName },
+            'DM from unregistered Discord channel',
+          );
+          return;
+        }
+
+        this.opts.onMessage(chatJid, {
+          id: p.d.id,
+          chat_jid: chatJid,
+          sender,
+          sender_name: senderName,
+          content,
+          timestamp,
+          is_from_me: false,
+        });
+
+        logger.info(
+          { chatJid, senderName },
+          'Discord DM stored (raw fallback)',
+        );
+      },
+    );
+
     return new Promise<void>((resolve) => {
       this.client!.once(Events.ClientReady, (readyClient) => {
+        const guilds = readyClient.guilds.cache.map((g) => ({
+          id: g.id,
+          name: g.name,
+          members: g.memberCount,
+        }));
         logger.info(
-          { username: readyClient.user.tag, id: readyClient.user.id },
+          {
+            username: readyClient.user.tag,
+            id: readyClient.user.id,
+            guildCount: guilds.length,
+            guilds,
+          },
           'Discord bot connected',
         );
         console.log(`\n  Discord bot: ${readyClient.user.tag}`);

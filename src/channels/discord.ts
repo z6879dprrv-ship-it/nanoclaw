@@ -215,8 +215,7 @@ export class DiscordChannel implements Channel {
           p.d.author?.global_name || p.d.author?.username || 'unknown';
         const sender = p.d.author?.id || 'unknown';
         let content = p.d.content ?? '';
-        const timestamp =
-          p.d.timestamp || new Date(Date.now()).toISOString();
+        const timestamp = p.d.timestamp || new Date(Date.now()).toISOString();
 
         // Translate Discord @bot mentions into TRIGGER_PATTERN format
         const botId = this.client?.user?.id;

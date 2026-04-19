@@ -27,7 +27,7 @@ import {
 } from './container-runtime.js';
 import { OneCLI } from '@onecli-sh/sdk';
 import { validateAdditionalMounts } from './mount-security.js';
-import { RegisteredGroup } from './types.js';
+import { BackendConfig, RegisteredGroup } from './types.js';
 
 const onecli = new OneCLI({ url: ONECLI_URL, apiKey: ONECLI_API_KEY });
 
@@ -44,6 +44,7 @@ export interface ContainerInput {
   isScheduledTask?: boolean;
   assistantName?: string;
   script?: string;
+  model?: string; // Overrides the SDK's default model per-invocation.
 }
 
 export interface ContainerOutput {
@@ -243,10 +244,26 @@ function buildVolumeMounts(
   return mounts;
 }
 
+/**
+ * Rewrite a host-facing URL so it resolves from inside a container. Any
+ * `localhost` / `127.0.0.1` becomes `host.docker.internal`, which Docker
+ * Desktop resolves natively and Linux Docker picks up via the
+ * `--add-host=host.docker.internal:host-gateway` flag emitted by
+ * `hostGatewayArgs()`. Apple Container users whose bridge isn't reachable
+ * via that hostname can set the backend baseUrl to the bridge IP directly
+ * (e.g. `http://192.168.64.1:1234`) to skip the rewrite.
+ */
+function rewriteLocalhostForContainer(url: string): string {
+  return url
+    .replace(/^(https?:\/\/)localhost(?=[:/]|$)/, '$1host.docker.internal')
+    .replace(/^(https?:\/\/)127\.0\.0\.1(?=[:/]|$)/, '$1host.docker.internal');
+}
+
 async function buildContainerArgs(
   mounts: VolumeMount[],
   containerName: string,
   agentIdentifier?: string,
+  backend?: BackendConfig,
 ): Promise<string[]> {
   const args: string[] = ['run', '-i', '--rm', '--name', containerName];
 
@@ -255,6 +272,8 @@ async function buildContainerArgs(
 
   // OneCLI gateway handles credential injection — containers never see real secrets.
   // The gateway intercepts HTTPS traffic and injects API keys or OAuth tokens.
+  // Local backends (HTTP traffic to host.docker.internal) bypass the gateway,
+  // so OneCLI's "not reachable" warning is harmless for those groups.
   const onecliApplied = await onecli.applyContainerConfig(args, {
     addHostMapping: false, // Nanoclaw already handles host gateway
     agent: agentIdentifier,
@@ -270,6 +289,29 @@ async function buildContainerArgs(
 
   // Runtime-specific args for host gateway resolution
   args.push(...hostGatewayArgs());
+
+  // Per-group backend overrides. Pushed AFTER OneCLI so they take precedence
+  // (Docker keeps the last -e for a given key).
+  if (backend) {
+    if (backend.baseUrl !== undefined) {
+      args.push(
+        '-e',
+        `ANTHROPIC_BASE_URL=${rewriteLocalhostForContainer(backend.baseUrl)}`,
+      );
+    }
+    if (backend.authToken !== undefined) {
+      args.push('-e', `ANTHROPIC_AUTH_TOKEN=${backend.authToken}`);
+    }
+    if (backend.apiKey !== undefined) {
+      args.push('-e', `ANTHROPIC_API_KEY=${backend.apiKey}`);
+    }
+    if (backend.model !== undefined) {
+      args.push('-e', `ANTHROPIC_MODEL=${backend.model}`);
+    }
+    if (backend.attributionHeader === false) {
+      args.push('-e', 'CLAUDE_CODE_ATTRIBUTION_HEADER=0');
+    }
+  }
 
   // Run as host user so bind-mounted files are accessible.
   // Skip when running as root (uid 0), as the container's node user (uid 1000),
@@ -312,11 +354,19 @@ export async function runContainerAgent(
   const agentIdentifier = input.isMain
     ? undefined
     : group.folder.toLowerCase().replace(/_/g, '-');
+  const backend = group.containerConfig?.backend;
   const containerArgs = await buildContainerArgs(
     mounts,
     containerName,
     agentIdentifier,
+    backend,
   );
+
+  // If the group pins a model, thread it through to the agent-runner so the
+  // SDK uses it even when ANTHROPIC_MODEL env var isn't honored.
+  if (backend?.model && !input.model) {
+    input.model = backend.model;
+  }
 
   logger.debug(
     {

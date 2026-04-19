@@ -27,9 +27,29 @@ export interface AllowedRoot {
   description?: string;
 }
 
+/**
+ * Per-group backend override. When undefined, the group uses the host's
+ * default Anthropic credentials (injected by OneCLI). When set, the
+ * specified env vars override them inside the agent container so the group
+ * can run against a local model (LM Studio, Ollama with an Anthropic-
+ * compatible proxy) or a different provider entirely.
+ *
+ * The `harness` field is reserved for a future alternate runtime (Pi).
+ * Only 'claude-code' is consumed today.
+ */
+export interface BackendConfig {
+  harness?: 'claude-code';
+  baseUrl?: string; // ANTHROPIC_BASE_URL, e.g. "http://localhost:1234"
+  authToken?: string; // ANTHROPIC_AUTH_TOKEN, e.g. "lmstudio"
+  apiKey?: string; // ANTHROPIC_API_KEY. Empty string clears the var.
+  model?: string; // e.g. "qwen/qwen3.6-35b-a3b"
+  attributionHeader?: boolean; // false → CLAUDE_CODE_ATTRIBUTION_HEADER=0
+}
+
 export interface ContainerConfig {
   additionalMounts?: AdditionalMount[];
   timeout?: number; // Default: 300000 (5 minutes)
+  backend?: BackendConfig;
 }
 
 export interface RegisteredGroup {

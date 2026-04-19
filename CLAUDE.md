@@ -25,6 +25,10 @@ Single Node.js process with skill-based channel system. Channels (WhatsApp, Tele
 
 API keys, secret keys, OAuth tokens, and auth credentials are managed by the OneCLI gateway — which handles secret injection into containers at request time, so no keys or tokens are ever passed to containers directly. Run `onecli --help`.
 
+## Per-group backend overrides
+
+`ContainerConfig.backend` (`src/types.ts`) lets an individual group override `ANTHROPIC_BASE_URL`, `ANTHROPIC_AUTH_TOKEN`, `ANTHROPIC_API_KEY`, `ANTHROPIC_MODEL`, and `CLAUDE_CODE_ATTRIBUTION_HEADER` inside the agent container. Groups with no backend set use the host defaults (OneCLI-injected Anthropic). `localhost`/`127.0.0.1` in `baseUrl` is rewritten to `host.docker.internal` automatically so the container can reach a local model server on the host. `backend.harness` is reserved for a future alternate runtime (Pi); only `claude-code` is consumed today. Use `/set-backend` to configure.
+
 ## Skills
 
 Four types of skills exist in NanoClaw. See [CONTRIBUTING.md](CONTRIBUTING.md) for the full taxonomy and guidelines.
@@ -43,6 +47,7 @@ Four types of skills exist in NanoClaw. See [CONTRIBUTING.md](CONTRIBUTING.md) f
 | `/init-onecli` | Install OneCLI Agent Vault and migrate `.env` credentials to it |
 | `/qodo-pr-resolver` | Fetch and fix Qodo PR review issues interactively or in batch |
 | `/get-qodo-rules` | Load org- and repo-level coding rules from Qodo before code tasks |
+| `/set-backend` | Route a specific group to a local model (LM Studio, Ollama) or a different provider via `containerConfig.backend` |
 
 ## Contributing
 
